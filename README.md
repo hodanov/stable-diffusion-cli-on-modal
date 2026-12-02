@@ -116,6 +116,14 @@ This script downloads and uses a model from HuggingFace, but if you want to use 
 HUGGING_FACE_TOKEN="Write your hugging face token here."
 ```
 
+To download Anima models or LoRAs from Civitai, also set a Civitai API key
+(create one under Account Settings → API Keys on Civitai).
+Civitai requires it for every download.
+
+```txt
+CIVITAI_TOKEN="Write your Civitai API key here."
+```
+
 ### 3. Add the model to ./app/config.yml
 
 Add the model used for inference. Use the Safetensors file as is. VAE, LoRA, and Textual Inversion are also configurable.
@@ -265,5 +273,9 @@ Recommended settings, from the model card:
   - Avoid `score_*` tags with the Aesthetic variant.
 - An empty `--n-prompt` uses the model card's recommended negative prompt.
 - Only diffusers' FlowMatch Euler scheduler is available. The model card's ComfyUI samplers (`er_sde`, `beta57`) are not.
+- `transformer_url` and `loras[].url` also accept a Civitai download link:
+  the link of the Download button on the model page, such as
+  `https://civitai.com/api/download/models/<numeric model version id>`.
+  Set `CIVITAI_TOKEN` in `.env`. Only safetensors files are supported.
 
 Thank you.
