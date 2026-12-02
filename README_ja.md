@@ -161,7 +161,7 @@ LoRAは下記のように指定します。
 # 設定例
 loras:
   - name: mecha.safetensors # ファイル名を指定。任意の名前で良いが、拡張子`.safetensors`は必須。
-    url: https://civitai.com/api/download/models/150907?type=Model&format=SafeTensor # ダウンロードリンクを指定
+    url: https://civitai.com/api/download/models/<数字のバージョン ID>?type=Model&format=SafeTensor # ダウンロードリンクを指定
 ```
 
 SDXLを使いたい場合は`version`に`sdxl`を指定し、urlに使いたいsdxlのモデルを指定します。
