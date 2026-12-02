@@ -115,6 +115,15 @@ Hugging FaceのトークンをHUGGING_FACE_TOKENに記入します。
 HUGGING_FACE_TOKEN="ここにHuggingFaceのトークンを記載する"
 ```
 
+Anima のモデルや LoRA を Civitai からダウンロードする場合は、
+Civitai の API キーも設定します。
+キーは Civitai の Account Settings → API Keys で発行できます。
+Civitai はどのダウンロードにも API キーを要求します。
+
+```txt
+CIVITAI_TOKEN="ここにCivitaiのAPIキーを記載する"
+```
+
 ### 3. ./app/config.ymlを設定する
 
 推論に使うモデルを設定します。Safetensorsファイルをそのまま利用します。VAE、LoRA、Textual Inversionも設定可能です。
@@ -152,7 +161,7 @@ LoRAは下記のように指定します。
 # 設定例
 loras:
   - name: mecha.safetensors # ファイル名を指定。任意の名前で良いが、拡張子`.safetensors`は必須。
-    url: https://civitai.com/api/download/models/150907?type=Model&format=SafeTensor # ダウンロードリンクを指定
+    url: https://civitai.com/api/download/models/<数字のバージョン ID>?type=Model&format=SafeTensor # ダウンロードリンクを指定
 ```
 
 SDXLを使いたい場合は`version`に`sdxl`を指定し、urlに使いたいsdxlのモデルを指定します。
@@ -266,3 +275,8 @@ uv run modal volume rm sdxl-models /<モデル名>
   - Aesthetic では `score_*` タグを使わないでください。
 - `--n-prompt` を空にすると、モデルカードの推奨ネガティブプロンプトを使います。
 - スケジューラは diffusers の FlowMatch Euler のみです。モデルカードにある ComfyUI のサンプラー（`er_sde`、`beta57`）は使えません。
+- `transformer_url` と `loras[].url` には Civitai のダウンロードリンクも指定できます。
+  モデルページの Download ボタンのリンク
+  （`https://civitai.com/api/download/models/<数字のバージョン ID>`）を使います。
+  `.env` に `CIVITAI_TOKEN` を設定してください。
+  対応しているのは safetensors 形式のファイルだけです。

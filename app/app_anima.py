@@ -3,11 +3,18 @@ from __future__ import annotations
 import io
 import math
 import os
+import re
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, override
 from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, build_opener
 
 from modal import App, Image, Secret, Volume, enter, method
+
+if TYPE_CHECKING:
+    from http.client import HTTPResponse
+    from urllib.request import Request
 
 DEFAULT_ANIMA_REPO_ID = "circlestone-labs/Anima-Base-v1.0-Diffusers"
 MODEL_VOLUME_NAME = "anima-models"
@@ -38,6 +45,11 @@ LLM_ADAPTER_PREFIX = "llm_adapter."
 # Written last by download_model(), so a run that failed half-way (e.g. in
 # the conversion) is retried instead of being skipped as already downloaded.
 DOWNLOAD_COMPLETE_MARKER = ".download_complete"
+HF_HOST = "huggingface.co"
+CIVITAI_HOST = "civitai.com"
+# The link behind the Download button of a Civitai model page. Its path has no
+# file name, so the file is saved under the model version id instead.
+CIVITAI_DOWNLOAD_PATH = re.compile(r"^/api/download/models/(\d+)/?$")
 
 model_volume = Volume.from_name(MODEL_VOLUME_NAME, create_if_missing=True)
 app_image = Image.from_dockerfile(
@@ -70,6 +82,61 @@ def filename_from_url(url: str) -> str:
     """Return the file name a URL points at, ignoring query and fragment."""
     parsed = urlparse(url)
     return Path(parsed.path).name
+
+
+def is_host(url: str, host: str) -> bool:
+    """Return whether the URL is on host or one of its subdomains."""
+    hostname = urlparse(url).hostname or ""
+    return hostname == host or hostname.endswith(f".{host}")
+
+
+def local_filename(url: str) -> str:
+    """
+    Return the file name a downloaded URL is saved as.
+
+    Setup and inference both derive it from the URL alone, so the inference
+    container finds the file without asking the download host.
+    """
+    if is_host(url, CIVITAI_HOST):
+        match = CIVITAI_DOWNLOAD_PATH.match(urlparse(url).path)
+        if match is None:
+            msg = (
+                f"Unsupported Civitai URL: {url}. Use the link of the Download "
+                "button on the model page (https://civitai.com/api/download/models/<id>)."
+            )
+            raise ValueError(msg)
+        # Only safetensors files are supported, like the other downloads.
+        return f"civitai-{match.group(1)}.safetensors"
+    return filename_from_url(normalize_hf_url(url))
+
+
+class StripAuthOnRedirect(HTTPRedirectHandler):
+    """
+    Drop the Authorization header when a redirect leaves the original host.
+
+    Civitai and Hugging Face redirect to signed storage URLs, which must not
+    receive the token (and S3-style storage rejects a second auth method).
+    """
+
+    @override
+    def redirect_request(
+        self,
+        req: Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> Request | None:
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
+        if new_req is not None and urlparse(newurl).hostname != urlparse(req.full_url).hostname:
+            new_req.remove_header("Authorization")
+        return new_req
+
+
+def open_url(req: Request) -> HTTPResponse:
+    """Open req, following redirects without carrying the token to other hosts."""
+    return build_opener(StripAuthOnRedirect).open(req)
 
 
 def split_anima_checkpoint(state_dict: dict) -> tuple[dict, dict]:
@@ -130,28 +197,44 @@ def upscale_size(height: int, width: int) -> tuple[int, int]:
     return new_height, new_width
 
 
-def download_file(url: str, dest_dir: Path, token: str) -> Path:
-    """Stream a file to dest_dir, sending the HF token for gated repos."""
+def download_file(url: str, dest_dir: Path, hf_token: str, civitai_token: str) -> Path:
+    """
+    Stream a file to dest_dir.
+
+    Each token goes only to its own host: the HF token for gated repos, the
+    Civitai token for Civitai, which requires one for every download.
+    """
     import shutil
     from urllib.error import HTTPError
-    from urllib.request import Request, urlopen
+    from urllib.request import Request
 
     normalized_url = normalize_hf_url(url)
     ensure_http_url(normalized_url)
+    is_civitai = is_host(normalized_url, CIVITAI_HOST)
+    token = civitai_token if is_civitai else hf_token if is_host(normalized_url, HF_HOST) else ""
     headers = {"User-Agent": "Mozilla/5.0"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    dest = dest_dir / filename_from_url(normalized_url)
+    dest = dest_dir / local_filename(normalized_url)
     dest_dir.mkdir(parents=True, exist_ok=True)
     # The scheme is restricted to http(s) above.
     req = Request(normalized_url, headers=headers)  # noqa: S310
+    token_hint = ". Civitai needs an API key: set CIVITAI_TOKEN in .env." if is_civitai else ""
     try:
-        with urlopen(req) as response, dest.open("wb") as f:  # noqa: S310
-            shutil.copyfileobj(response, f, length=16 * 1024 * 1024)
+        with open_url(req) as response:
+            # A page instead of the file, e.g. the login page Civitai
+            # redirects to (with HTTP 200) when the API key is missing.
+            if response.headers.get("Content-Type", "").startswith("text/html"):
+                msg = f"Failed to download {normalized_url}: got an HTML page, not a model file{token_hint}"
+                raise ValueError(msg)
+            with dest.open("wb") as f:
+                shutil.copyfileobj(response, f, length=16 * 1024 * 1024)
     except HTTPError as e:
         # Modal can't pickle the open response held by HTTPError; re-raise a
         # plain exception so the actual status reaches the caller.
         msg = f"Failed to download {normalized_url}: HTTP {e.code} {e.reason}"
+        if e.code in (401, 403):
+            msg += token_hint
         raise ValueError(msg) from e
     return dest
 
@@ -193,7 +276,7 @@ def convert_single_file(checkpoint_path: Path, model_path: Path) -> None:
 
 
 class AnimaSetup:
-    def __init__(self, config: dict, token: str) -> None:
+    def __init__(self, config: dict, token: str, civitai_token: str = "") -> None:
         anima_config = config.get("anima")
         if anima_config is None:
             msg = "anima is required in config.yml."
@@ -212,7 +295,12 @@ class AnimaSetup:
             if not lora.get("url"):
                 msg = "Each entry in anima.loras needs a url."
                 raise ValueError(msg)
+        # Reject unsupported URLs before the long repo download starts.
+        for url in [self.__transformer_url or "", *(lora["url"] for lora in self.__loras)]:
+            if url:
+                local_filename(url)
         self.__token: str = token
+        self.__civitai_token: str = civitai_token
 
     @property
     def model_path(self) -> Path:
@@ -243,6 +331,7 @@ class AnimaSetup:
                 self.__transformer_url,
                 Path(HF_CACHE_DIR),
                 self.__token,
+                self.__civitai_token,
             )
             convert_single_file(checkpoint_path, self.model_path)
             checkpoint_path.unlink()
@@ -252,9 +341,9 @@ class AnimaSetup:
     def download_loras(self) -> None:
         lora_dir = self.model_path / LORA_DIR_NAME
         for lora in self.__loras:
-            if (lora_dir / filename_from_url(normalize_hf_url(lora["url"]))).exists():
+            if (lora_dir / local_filename(lora["url"])).exists():
                 continue
-            download_file(lora["url"], lora_dir, self.__token)
+            download_file(lora["url"], lora_dir, self.__token, self.__civitai_token)
 
 
 @app.function(
@@ -272,11 +361,12 @@ def prepare_anima() -> None:
     import yaml
 
     token: str = os.environ.get("HUGGING_FACE_TOKEN", "")
+    civitai_token: str = os.environ.get("CIVITAI_TOKEN", "")
     with Path("/config.yml").open() as file:
         config: dict = yaml.safe_load(file)
 
     model_volume.reload()
-    setup = AnimaSetup(config, token)
+    setup = AnimaSetup(config, token, civitai_token)
     if setup.is_downloaded:
         print(f"The model already exists at '{setup.model_path}'. Skipping the download.")  # noqa: T201
     else:
@@ -334,7 +424,7 @@ class AnimaTxt2Img:
             adapter_names = []
             for index, lora in enumerate(loras):
                 adapter_name = f"lora_{index}"
-                lora_path = model_path / LORA_DIR_NAME / filename_from_url(normalize_hf_url(lora["url"]))
+                lora_path = model_path / LORA_DIR_NAME / local_filename(lora["url"])
                 self.__pipe.load_lora_weights(str(lora_path), adapter_name=adapter_name)
                 adapter_names.append(adapter_name)
             self.__pipe.set_adapters(
