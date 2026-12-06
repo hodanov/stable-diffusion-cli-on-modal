@@ -50,6 +50,8 @@ CIVITAI_HOST = "civitai.com"
 # The link behind the Download button of a Civitai model page. Its path has no
 # file name, so the file is saved under the model version id instead.
 CIVITAI_DOWNLOAD_PATH = re.compile(r"^/api/download/models/(\d+)/?$")
+# Diffusers key of a Cosmos transformer block, after conversion.
+TRANSFORMER_BLOCK_KEY = re.compile(r"^transformer_blocks\.(\d+)\.")
 
 model_volume = Volume.from_name(MODEL_VOLUME_NAME, create_if_missing=True)
 app_image = Image.from_dockerfile(
@@ -162,6 +164,24 @@ def split_anima_checkpoint(state_dict: dict) -> tuple[dict, dict]:
     return transformer_state_dict, text_conditioner_state_dict
 
 
+def fit_transformer_config(config: dict, state_dict: dict) -> dict:
+    """
+    Return the transformer config with num_layers matching the checkpoint.
+
+    Community merges such as Anima-2.9B stack more blocks (40) on the same
+    chassis as the 28-block base, so the base repo's config can't hold them.
+    Any other mismatch still fails the strict load.
+    """
+    block_indices = [
+        int(match.group(1))
+        for key in state_dict
+        if (match := TRANSFORMER_BLOCK_KEY.match(key)) is not None
+    ]
+    if not block_indices:
+        return config
+    return {**config, "num_layers": max(block_indices) + 1}
+
+
 def round_to_multiple(value: float, multiple: int = SIZE_MULTIPLE) -> int:
     """Round half up (not Python's half-to-even) to a positive multiple."""
     return max(multiple, math.floor(value / multiple + 0.5) * multiple)
@@ -243,9 +263,10 @@ def convert_single_file(checkpoint_path: Path, model_path: Path) -> None:
     """
     Replace the transformer and text conditioner in model_path with a single-file checkpoint.
 
-    The configs come from the Diffusers repo already in model_path (all Anima
-    variants share the architecture), so nothing is fetched from the gated
-    nvidia Cosmos repo that from_single_file would otherwise ask for.
+    The configs come from the Diffusers repo already in model_path (Anima
+    variants share the architecture apart from the transformer depth, which is
+    taken from the checkpoint), so nothing is fetched from the gated nvidia
+    Cosmos repo that from_single_file would otherwise ask for.
     """
     import torch
     from accelerate import init_empty_weights
@@ -267,8 +288,12 @@ def convert_single_file(checkpoint_path: Path, model_path: Path) -> None:
         (AnimaTextConditioner, "text_conditioner", text_conditioner_state_dict),
     ):
         component_path = model_path / subfolder
+        config = model_class.load_config(component_path)
+        if model_class is CosmosTransformer3DModel:
+            config = fit_transformer_config(config, state_dict)
         with init_empty_weights():
-            model = model_class.from_config(model_class.load_config(component_path))
+            # save_pretrained below writes the fitted config next to the weights.
+            model = model_class.from_config(config)
         # strict=True lists every missing/unexpected key if the checkpoint
         # does not match the architecture.
         model.load_state_dict(state_dict, strict=True, assign=True)

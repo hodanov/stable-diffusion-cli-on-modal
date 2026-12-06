@@ -11,6 +11,7 @@ from app_anima import (
     MAX_AREA,
     AnimaSetup,
     StripAuthOnRedirect,
+    fit_transformer_config,
     local_filename,
     resolve_size,
     split_anima_checkpoint,
@@ -47,6 +48,28 @@ class TestSplitAnimaCheckpoint:
             "embed.weight": 3,
             "blocks.0.cross_attn.k_proj.weight": 4,
         }
+
+
+class TestFitTransformerConfig:
+    def test_matches_num_layers_to_the_blocks_in_the_checkpoint(self) -> None:
+        # Merges such as Anima-2.9B stack 40 blocks on the 28-block base.
+        config = {"num_layers": 28, "num_attention_heads": 16}
+        state_dict = {
+            "patch_embed.proj.weight": 0,
+            "transformer_blocks.0.attn1.to_q.weight": 1,
+            "transformer_blocks.39.ff.net.2.weight": 2,
+        }
+
+        fitted = fit_transformer_config(config, state_dict)
+
+        assert fitted == {"num_layers": 40, "num_attention_heads": 16}
+        # The repo config is left untouched.
+        assert config["num_layers"] == 28
+
+    def test_keeps_the_config_without_any_blocks(self) -> None:
+        config = {"num_layers": 28}
+
+        assert fit_transformer_config(config, {"patch_embed.proj.weight": 0}) == config
 
 
 class TestResolveSize:
